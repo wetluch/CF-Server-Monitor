@@ -15,6 +15,11 @@ import {
   DASHBOARD_LATENCY_WINDOW_POINTS,
   DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE
 } from '../utils/config.js';
+import {
+  attachReturnRoutesToServer,
+  attachReturnRoutesToServers,
+  getReturnRoutesByServerIds
+} from '../utils/returnRoutes.js';
 
 const PROBE_FIELDS = ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 
@@ -196,11 +201,13 @@ export async function handleServerAPI(request, env, sys) {
   const server = await getServerDetail(env.DB, id, canViewPrivate);
   if (!server) return createNotFoundResponse('Server not found');
   
-  const [latestMetrics, realtimeState] = await Promise.all([
+  const [latestMetrics, realtimeState, returnRoutesMap] = await Promise.all([
     getLatestMetrics(env.DB, id, server),
-    getRealtimeStateForServers(env, [id])
+    getRealtimeStateForServers(env, [id]),
+    getReturnRoutesByServerIds(env.DB, [id])
   ]);
   mergeMetricsIntoServer(server, latestMetrics);
+  attachReturnRoutesToServer(server, returnRoutesMap.get(String(id)));
   server.latestReportUpdates = realtimeState.latestReportUpdates;
   server.sysConfig = {
     long_history_points: Number(normalizeLongHistoryPoints(sys.long_history_points))
@@ -222,14 +229,16 @@ export async function handleServersAPI(request, env, sys) {
   const shouldIncludeLatencyHistory = sys.show_three_net_details === 'true';
   
   const serverIds = results.map(server => server.id).filter(Boolean);
-  const [latestMetricsMap, realtimeState, latencyHistory] = await Promise.all([
+  const [latestMetricsMap, realtimeState, latencyHistory, returnRoutesMap] = await Promise.all([
     getLatestMetricsForAllServers(env.DB),
     getRealtimeStateForServers(env, serverIds),
     shouldIncludeLatencyHistory
       ? getDashboardLatencyHistory(env.DB, results)
-      : Promise.resolve(new Map())
+      : Promise.resolve(new Map()),
+    getReturnRoutesByServerIds(env.DB, serverIds)
   ]);
   attachLatencyHistoryToServers(results, latencyHistory);
+  attachReturnRoutesToServers(results, returnRoutesMap);
   
   const now = Date.now();
   let globalOnline = 0;
