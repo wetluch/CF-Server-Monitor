@@ -1053,7 +1053,7 @@ const cspErrors = reactive({
 
 const offlineNotifyOptions = computed(() => [
   { value: '0', label: `${props.trans.disabled}` },
-  ...[5, 6, 7, 8, 9, 10, 15, 20, 30].map(minutes => {
+  ...Array.from({ length: 29 }, (_, index) => index + 2).map(minutes => {
     const label = props.trans.notifyOfflineMinutes
       ? props.trans.notifyOfflineMinutes.replace('{minutes}', minutes)
       : `${minutes} min`
