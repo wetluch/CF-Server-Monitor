@@ -384,10 +384,97 @@ function parseDashboardLatencySample(row) {
   }
 }
 
+function parseDashboardBaseline24h(row) {
+  if (!row?.sample_json) return undefined;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(row.sample_json);
+  } catch (_) {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  const baseline = {};
+  for (const field of LATENCY_NODE_FIELDS) {
+    const raw = Number(parsed[field]);
+    if (Number.isFinite(raw) && raw > 0) {
+      baseline[field] = Math.round(raw * 10) / 10;
+    }
+  }
+  return Object.keys(baseline).length > 0 ? baseline : undefined;
+}
+
+function buildBaseline24hSubquery({ partitionId, cutoff24h, queryEnd, minTimestamp = 0, oldTableExists = false, tableBoundary = 0 }) {
+  const effectiveStart = Math.max(cutoff24h, Number(minTimestamp) || 0);
+  const jsonArgs = LATENCY_NODE_FIELDS.map(
+    field => `'${field}', AVG(CASE WHEN CAST(ping_${field} AS REAL) > 0 THEN CAST(ping_${field} AS REAL) END)`
+  ).join(', ');
+  const pingCols = LATENCY_NODE_FIELDS.map(field => `ping_${field}`).join(', ');
+
+  if (oldTableExists && effectiveStart < tableBoundary) {
+    const oldStartId = buildHistoryId(partitionId, effectiveStart);
+    const oldEndId = buildHistoryId(partitionId, Math.min(queryEnd, tableBoundary));
+    const curStartId = buildHistoryId(partitionId, Math.max(effectiveStart, tableBoundary));
+    const curEndId = buildHistoryId(partitionId, queryEnd);
+    return {
+      sql: `(
+        SELECT json_object(${jsonArgs})
+        FROM (
+          SELECT ${pingCols} FROM metrics_history_old WHERE id >= ? AND id < ?
+          UNION ALL
+          SELECT ${pingCols} FROM metrics_history WHERE id >= ? AND id < ?
+        )
+      )`,
+      bindValues: [oldStartId, oldEndId, curStartId, curEndId]
+    };
+  }
+
+  const startId = buildHistoryId(partitionId, effectiveStart);
+  const endId = buildHistoryId(partitionId, queryEnd);
+  return {
+    sql: `(
+      SELECT json_object(${jsonArgs})
+      FROM metrics_history
+      WHERE id >= ? AND id < ?
+    )`,
+    bindValues: [startId, endId]
+  };
+}
+
+function buildDashboardLatencyQueryWithBaseline(sparseQuery, baselineSubquery) {
+  const anchor = /AS\s+end_id\s+FROM\s+sample_ranges\s*\)\s*SELECT\s+/;
+  const match = anchor.exec(sparseQuery.sql);
+  const tail = /FROM\s+id_ranges\s+AS\s+ranges\s+ORDER\s+BY\s+ranges\.range_start\s+ASC\s*$/;
+  const tailMatch = tail.exec(sparseQuery.sql);
+  if (!match || !tailMatch) {
+    throw new Error('Unexpected sparse query shape for dashboard latency baseline');
+  }
+  const headEnd = match.index + match[0].length;
+  const prefix = sparseQuery.sql.slice(0, headEnd);
+  const sampleExprAndAlias = sparseQuery.sql.slice(headEnd, tailMatch.index);
+  const sql = `${prefix}0 AS row_kind, ranges.range_start AS sort_key, ${sampleExprAndAlias}FROM id_ranges AS ranges
+      UNION ALL
+      SELECT 1 AS row_kind, 0 AS sort_key, ${baselineSubquery.sql} AS sample_json
+      ORDER BY row_kind ASC, sort_key ASC`;
+  return {
+    sql,
+    bindValues: [...sparseQuery.bindValues, ...baselineSubquery.bindValues]
+  };
+}
+
 function normalizeDashboardLatencyWindow(sampleRows, { queryStart, intervalMs, points, minTimestamp = 0 }) {
+  const windowRows = [];
+  let baselineRow = null;
+  for (const row of sampleRows || []) {
+    if (Number(row?.row_kind) === 1) {
+      baselineRow = row;
+    } else {
+      windowRows.push(row);
+    }
+  }
+
   const rows = Array.from({ length: points }, (_, index) => {
     const bucketTimestamp = queryStart + index * intervalMs;
-    const sample = parseDashboardLatencySample(sampleRows?.[index]);
+    const sample = parseDashboardLatencySample(windowRows[index]);
     if (!sample || typeof sample !== 'object') {
       return { timestamp: bucketTimestamp };
     }
@@ -404,7 +491,12 @@ function normalizeDashboardLatencyWindow(sampleRows, { queryStart, intervalMs, p
     };
   });
 
-  return normalizeDashboardLatencyRows(rows, { includeEmpty: true });
+  const normalized = normalizeDashboardLatencyRows(rows, { includeEmpty: true });
+  const baseline24h = parseDashboardBaseline24h(baselineRow);
+  if (baseline24h) {
+    normalized.baseline24h = baseline24h;
+  }
+  return normalized;
 }
 
 export async function getDashboardLatencyHistory(db, servers, options = {}) {
@@ -440,14 +532,18 @@ export async function getDashboardLatencyHistory(db, servers, options = {}) {
     : DASHBOARD_LATENCY_WINDOW_POINTS;
   const queryEnd = Math.floor(now / 1000) * 1000 + 1000;
   const cutoff = now - DASHBOARD_LATENCY_WINDOW_HOURS * 60 * 60 * 1000;
+  const cutoff24h = now - 24 * 60 * 60 * 1000;
   const columns = DASHBOARD_LATENCY_COLUMNS.join(', ');
 
   const nowDate = new Date(now);
   const day = nowDate.getUTCDay();
   const thisSunday = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate() - day));
-  const oldTableExists = cutoff < thisSunday.getTime() && !!await db.prepare(
+  const needsOldCheck = cutoff24h < thisSunday.getTime();
+  const hasOldTable = needsOldCheck && !!await db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='metrics_history_old'`
   ).first();
+  const oldTableExists = cutoff < thisSunday.getTime() && hasOldTable;
+  const oldTableExists24h = cutoff24h < thisSunday.getTime() && hasOldTable;
 
   const queryStart = cutoff;
   const intervalMs = Math.max(10_000, Math.ceil((queryEnd - queryStart) / points));
@@ -502,7 +598,19 @@ export async function getDashboardLatencyHistory(db, servers, options = {}) {
         tableBoundary: thisSunday.getTime(),
         sampleOrder: 'DESC'
       });
-      items.push({ serverId, sparseQuery, minTimestamp: historyInfo.startTimestamp });
+      const baselineSubquery = buildBaseline24hSubquery({
+        partitionId: historyInfo.partitionId,
+        cutoff24h,
+        queryEnd,
+        minTimestamp: historyInfo.startTimestamp,
+        oldTableExists: oldTableExists24h,
+        tableBoundary: thisSunday.getTime()
+      });
+      items.push({
+        serverId,
+        sparseQuery: buildDashboardLatencyQueryWithBaseline(sparseQuery, baselineSubquery),
+        minTimestamp: historyInfo.startTimestamp
+      });
     } catch (e) {
       debug('[DashboardLatency] query failed:', serverId, e?.message || e);
       applyEmpty(serverId);

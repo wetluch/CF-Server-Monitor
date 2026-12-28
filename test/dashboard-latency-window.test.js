@@ -417,3 +417,50 @@ test('dashboard latency history falls back to per-server queries when batch retu
     await miniflare.dispose();
   }
 });
+
+test('dashboard latency history computes 24h average baseline so a 2h congestion window does not normalize to green', async () => {
+  const miniflare = createMiniflare();
+
+  try {
+    const db = await miniflare.getD1Database('DB');
+    await createHistoryTable(db);
+
+    const partitionId = 7;
+    const now = Date.UTC(2026, 6, 29, 22, 0, 0);
+    const start24h = now - 24 * 60 * 60 * 1000;
+    const rows = [];
+    // 22 hours of normal 120ms latency (one sample per hour)
+    for (let h = 0; h < 22; h++) {
+      rows.push(latencyRow(partitionId, start24h + h * 3600_000 + 60_000, 120));
+    }
+    // Last 2 hours stuck at 220ms congestion (two samples)
+    rows.push(latencyRow(partitionId, now - 90 * 60_000, 220));
+    rows.push(latencyRow(partitionId, now - 10 * 60_000, 220));
+
+    await db.prepare(`
+      INSERT INTO metrics_history (
+        id, timestamp,
+        ping_ct, ping_cu, ping_cm, ping_bd,
+        loss_ct, loss_cu, loss_cm, loss_bd
+      )
+      VALUES ${rows.join(',')}
+    `).run();
+
+    const history = await getDashboardLatencyHistory(db, [{
+      id: 'server-baseline-24h',
+      history_partition_id: partitionId,
+      timestamp: start24h
+    }], {
+      now,
+      cache: false
+    });
+
+    const window = history.get('server-baseline-24h');
+    assert.ok(window.baseline24h, 'baseline24h should be returned');
+    // Expected 24h average: (22*120 + 2*220) / 24 = 128.3ms (much lower than the 2h 220ms congestion!)
+    assert.equal(window.baseline24h.ct, 128.3);
+    assert.ok(220 / window.baseline24h.ct >= 1.25, 'congested 2h latency should classify as hot against 24h baseline');
+  } finally {
+    await miniflare.dispose();
+  }
+});

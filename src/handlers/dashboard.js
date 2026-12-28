@@ -97,6 +97,9 @@ function attachLatencyHistoryToServers(servers, latencyHistory) {
     const window = latencyHistory?.get(String(server.id)) || createEmptyLatencyWindow();
     server.ping = window.ping;
     server.loss = window.loss;
+    if (window.baseline24h && Object.keys(window.baseline24h).length > 0) {
+      server.ping_baseline_24h = window.baseline24h;
+    }
   }
 }
 
