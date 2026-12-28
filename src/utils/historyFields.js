@@ -48,7 +48,6 @@ export const HISTORY_ALL_QUERY_COLUMNS = Object.freeze([
 ]);
 
 const HISTORY_AGGREGATION_MAX_FIELDS = Object.freeze([
-  'net_in_speed', 'net_out_speed',
   'disk_read_bps', 'disk_write_bps', 'disk_read_iops',
   'disk_write_iops', 'disk_await_ms', 'disk_util',
   'processes', 'tcp_conn', 'udp_conn'
@@ -56,6 +55,7 @@ const HISTORY_AGGREGATION_MAX_FIELDS = Object.freeze([
 
 const HISTORY_AGGREGATION_AVG_FIELDS = Object.freeze([
   'cpu', 'ram_used', 'swap_used',
+  'net_in_speed', 'net_out_speed',
   'ping_ct', 'ping_cu', 'ping_cm', 'ping_bd',
   'loss_ct', 'loss_cu', 'loss_cm', 'loss_bd'
 ]);

@@ -1255,8 +1255,8 @@ test('history metrics apply configured aggregation policies to batched POST samp
 
   assert.equal(metrics.cpu, 30);
   assert.equal(metrics.ping_ct, 20);
-  assert.equal(metrics.net_in_speed, 40 * 1024 * 1024);
-  assert.equal(metrics.net_out_speed, 8 * 1024 * 1024);
+  assert.equal(metrics.net_in_speed, (1024 + 40 * 1024 * 1024 + 8192) / 3);
+  assert.equal(metrics.net_out_speed, (2048 + 4096 + 8 * 1024 * 1024) / 3);
   assert.equal(metrics.tcp_conn, 30);
   assert.equal(metrics.net_rx, 3000);
   assert.equal(metrics.disk_read_bps, 80 * 1024 * 1024);
@@ -1332,8 +1332,8 @@ test('WSS history persistence carries pending history aggregates into next D1 wr
     assert.equal(persisted.persisted, true);
     assert.equal(savedRows.length, 1);
     assert.equal(savedRows[0][4], 11);
-    assert.equal(savedRows[0][6], 40 * 1024 * 1024);
-    assert.equal(savedRows[0][7], 9 * 1024 * 1024);
+    assert.equal(savedRows[0][6], (40 * 1024 * 1024 + 128 * 1024) / 2);
+    assert.equal(savedRows[0][7], (3 * 1024 * 1024 + 9 * 1024 * 1024) / 2);
     assert.equal(
       Object.prototype.hasOwnProperty.call(
         broadcaster.agentHistoryWrites.get('server-1'),
@@ -1477,9 +1477,9 @@ test('WSS history persistence keeps samples received during a D1 flush for the n
 
     assert.equal(skippedDuringFlush.persisted, false);
     assert.equal(savedRows.length, 1);
-    assert.equal(
-      broadcaster.agentHistoryWrites.get('server-1').pendingHistoryAggregate.max.net_in_speed,
-      5 * 1024 * 1024
+    assert.deepEqual(
+      broadcaster.agentHistoryWrites.get('server-1').pendingHistoryAggregate.avg.net_in_speed,
+      { sum: 5 * 1024 * 1024, count: 1 }
     );
 
     releaseFirstRun();
@@ -1504,7 +1504,7 @@ test('WSS history persistence keeps samples received during a D1 flush for the n
 
     assert.equal(secondResult.persisted, true);
     assert.equal(savedRows.length, 2);
-    assert.equal(savedRows[1][6], 5 * 1024 * 1024);
+    assert.equal(savedRows[1][6], (5 * 1024 * 1024 + 10 * 1024) / 2);
   } finally {
     Date.now = originalNow;
   }
